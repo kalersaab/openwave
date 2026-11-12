@@ -2,10 +2,11 @@ use anyhow::{Context, Result};
 use openwave_core::demux::mp4::{Mp4Reader, TrackType};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ pub struct NativePlayer {
     frame_queue: Arc<Mutex<VecDeque<DecodedFrame>>>,
     ffmpeg_child: Arc<Mutex<Option<Child>>>,
     ffplay_child: Arc<Mutex<Option<Child>>>,
+    audio_clock_ms: Arc<AtomicI64>,
+    audio_clock_generation: Arc<AtomicU64>,
     volume: i32,
     muted: bool,
     rate: f32,
@@ -50,10 +53,12 @@ impl NativePlayer {
             frame_queue: Arc::new(Mutex::new(VecDeque::new())),
             ffmpeg_child: Arc::new(Mutex::new(None)),
             ffplay_child: Arc::new(Mutex::new(None)),
+            audio_clock_ms: Arc::new(AtomicI64::new(-1)),
+            audio_clock_generation: Arc::new(AtomicU64::new(0)),
             volume: 100,
             muted: false,
             rate: 1.0,
-            max_frames: 10,
+            max_frames: 3,
             sequence: Arc::new(Mutex::new(0)),
             dropped_frames: Arc::new(Mutex::new(0)),
         })
@@ -162,13 +167,14 @@ impl NativePlayer {
         self.start_audio_player(&path, position_ms, has_audio)?;
         let read_rate = self.rate.clamp(0.25, 4.0);
         let child = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(["-hide_banner", "-loglevel", "info", "-nostats", "-nostdin"])
             .arg("-ss")
             .arg(format!("{:.3}", position_ms.max(0) as f64 / 1000.0))
             .arg("-readrate")
             .arg(read_rate.to_string())
             .arg("-i")
             .arg(&path)
+            .args(["-vf", "showinfo"])
             .args([
                 "-map",
                 "0:v:0",
@@ -185,7 +191,7 @@ impl NativePlayer {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("Could not start FFmpeg. Install FFmpeg and ensure it is available on PATH.");
         let mut child = match child {
@@ -205,6 +211,15 @@ impl NativePlayer {
                 anyhow::bail!("FFmpeg did not provide a video frame stream");
             }
         };
+        let stderr = match child.stderr.take() {
+            Some(stderr) => stderr,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.stop_ffplay()?;
+                anyhow::bail!("FFmpeg did not provide frame timestamp output");
+            }
+        };
         *self.ffmpeg_child.lock().unwrap() = Some(child);
 
         let state = Arc::clone(&self.state);
@@ -213,7 +228,27 @@ impl NativePlayer {
         let sequence = Arc::clone(&self.sequence);
         let dropped_frames = Arc::clone(&self.dropped_frames);
         let ffplay_child = Arc::clone(&self.ffplay_child);
+        let frame_base_ms = position_ms.max(0);
         let max_frames = self.max_frames.max(1);
+        let (pts_sender, pts_receiver) = mpsc::sync_channel(max_frames * 2);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => {
+                        eprintln!("FFmpeg timestamp read failed: {error}");
+                        break;
+                    }
+                };
+                if let Some(pts_ms) = parse_showinfo_pts_ms(&line) {
+                    if pts_sender.send(pts_ms).is_err() {
+                        break;
+                    }
+                } else if line.contains("error") || line.contains("Error") {
+                    eprintln!("FFmpeg: {line}");
+                }
+            }
+        });
         thread::spawn(move || {
             let frame_size = width as usize * height as usize * 3;
             let mut stdout = BufReader::new(stdout);
@@ -255,16 +290,12 @@ impl NativePlayer {
                     }
                 }
 
-                let captured_at = {
-                    let state = state.lock().unwrap();
-                    let Some(state) = state.as_ref().filter(|state| state.is_playing) else {
-                        break;
-                    };
-                    Duration::from_millis(
-                        state.position_ms.max(0) as u64
-                            + state.started_at.elapsed().as_millis() as u64,
-                    )
+                let Ok(pts_ms) = pts_receiver.recv() else {
+                    break;
                 };
+                let captured_at = Duration::from_millis(
+                    frame_base_ms.saturating_add(pts_ms.max(0) as i64) as u64,
+                );
                 let frame_sequence = {
                     let mut sequence = sequence.lock().unwrap();
                     let result = *sequence;
@@ -307,6 +338,7 @@ impl NativePlayer {
         command
             .args([
                 "-hide_banner",
+                "-stats",
                 "-loglevel",
                 "error",
                 "-nodisp",
@@ -320,21 +352,63 @@ impl NativePlayer {
             .arg(audio_filter(self.volume, self.muted, self.rate))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
-        let child = command.spawn().context(
+        let mut child = command.spawn().context(
             "Could not start FFplay for video audio. Install FFmpeg with FFplay and ensure it is available on PATH.",
         )?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("FFplay did not provide audio clock output")?;
+        let generation = self
+            .audio_clock_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.audio_clock_ms.store(-1, Ordering::Release);
+        let audio_clock_ms = Arc::clone(&self.audio_clock_ms);
+        let audio_clock_generation = Arc::clone(&self.audio_clock_generation);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                match reader.read_until(b'\r', &mut bytes) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("FFplay audio clock read failed: {error}");
+                        break;
+                    }
+                }
+                for line in bytes.split(|byte| *byte == b'\n') {
+                    let line = String::from_utf8_lossy(line);
+                    if let Some(position_ms) = parse_ffplay_audio_clock_ms(&line) {
+                        if audio_clock_generation.load(Ordering::Acquire) == generation {
+                            audio_clock_ms.store(position_ms, Ordering::Release);
+                        }
+                    } else if !line.contains("fd=")
+                        && !line.contains("aq=")
+                        && !line.trim().is_empty()
+                    {
+                        eprintln!("FFplay: {}", line.trim());
+                    }
+                }
+            }
+        });
         *self.ffplay_child.lock().unwrap() = Some(child);
         Ok(())
     }
 
     fn stop_ffplay(&self) -> Result<()> {
-        stop_child_result(&self.ffplay_child, "FFplay audio output")
+        self.audio_clock_generation.fetch_add(1, Ordering::AcqRel);
+        let result = stop_child_result(&self.ffplay_child, "FFplay audio output");
+        self.audio_clock_ms.store(-1, Ordering::Release);
+        result
     }
 
     fn restart_audio_player(&self) -> Result<()> {
-        let (path, position_ms) = {
+        let path = {
             let state_guard = self.state.lock().unwrap();
             let Some(state) = state_guard.as_ref() else {
                 return Ok(());
@@ -342,8 +416,9 @@ impl NativePlayer {
             if !state.is_playing || !state.has_audio {
                 return Ok(());
             }
-            (state.path.clone(), position_with_rate(state, self.rate))
+            state.path.clone()
         };
+        let position_ms = self.position();
         self.start_audio_player(&path, position_ms, true)
     }
 
@@ -373,10 +448,11 @@ impl NativePlayer {
     }
 
     pub fn pause(&mut self) -> Result<()> {
+        let position_ms = self.position();
         if let Some(state) = self.state.lock().unwrap().as_mut()
             && state.is_playing
         {
-            state.position_ms = position_with_rate(state, self.rate);
+            state.position_ms = position_ms;
             state.is_playing = false;
         }
         self.stop_ffmpeg()?;
@@ -449,7 +525,11 @@ impl NativePlayer {
             .as_ref()
             .map(|state| {
                 if state.is_playing {
-                    position_with_rate(state, self.rate)
+                    if state.has_audio {
+                        self.audio_clock_position().unwrap_or(state.position_ms)
+                    } else {
+                        position_with_rate(state, self.rate)
+                    }
                 } else {
                     state.position_ms
                 }
@@ -516,7 +596,39 @@ impl NativePlayer {
     }
 
     pub fn take_decoded_frame(&self) -> Option<DecodedFrame> {
-        self.frame_queue.lock().unwrap().pop_front()
+        let (has_audio, is_playing) = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| (state.has_audio, state.is_playing))
+            .unwrap_or((false, false));
+        let audio_clock_ms = if has_audio && is_playing {
+            self.audio_clock_position()?
+        } else {
+            i64::MAX
+        };
+        let presentation_limit = audio_clock_ms.saturating_add(50);
+        let (frame, dropped) = {
+            let mut queue = self.frame_queue.lock().unwrap();
+            let mut frame = None;
+            let mut dropped = 0;
+            while queue.front().is_some_and(|candidate| {
+                candidate.captured_at.as_millis() as i64 <= presentation_limit
+            }) {
+                if frame.replace(queue.pop_front().unwrap()).is_some() {
+                    dropped += 1;
+                }
+            }
+            (frame, dropped)
+        };
+        *self.dropped_frames.lock().unwrap() += dropped;
+        frame
+    }
+
+    fn audio_clock_position(&self) -> Option<i64> {
+        let position_ms = self.audio_clock_ms.load(Ordering::Acquire);
+        (position_ms >= 0).then_some(position_ms)
     }
 
     pub fn dropped_decoded_frames(&self) -> u64 {
@@ -592,6 +704,23 @@ fn position_with_rate(state: &PlaybackState, rate: f32) -> i64 {
         .min(state.duration_ms)
 }
 
+fn parse_showinfo_pts_ms(line: &str) -> Option<i64> {
+    let value = line.split_whitespace().find_map(|field| {
+        field
+            .strip_prefix("pts_time:")
+            .and_then(|value| value.parse::<f64>().ok())
+    })?;
+    (value.is_finite()).then_some((value * 1000.0).round() as i64)
+}
+
+fn parse_ffplay_audio_clock_ms(line: &str) -> Option<i64> {
+    if !line.contains("M-A:") {
+        return None;
+    }
+    let seconds = line.split_whitespace().next()?.parse::<f64>().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1000.0).round() as i64)
+}
+
 fn audio_filter(volume: i32, muted: bool, rate: f32) -> String {
     let mut filters = Vec::new();
     let mut tempo = rate.clamp(0.25, 4.0);
@@ -618,7 +747,24 @@ fn audio_filter(volume: i32, muted: bool, rate: f32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::audio_filter;
+    use super::{
+        DecodedFrame, NativePlayer, audio_filter, parse_ffplay_audio_clock_ms,
+        parse_showinfo_pts_ms,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    fn frame(sequence: u64) -> DecodedFrame {
+        DecodedFrame {
+            width: 1,
+            height: 1,
+            pitch: 3,
+            sequence,
+            captured_at: Duration::from_millis(sequence),
+            pixels: vec![0; 3],
+        }
+    }
 
     #[test]
     fn audio_filter_applies_volume_mute_and_rate() {
@@ -631,6 +777,66 @@ mod tests {
             audio_filter(100, false, 0.25),
             "atempo=0.5,atempo=0.5000,volume=1.00"
         );
+    }
+
+    #[test]
+    fn decoded_frame_read_returns_latest_and_discards_stale_frames() {
+        let player = NativePlayer::new().unwrap();
+        player
+            .frame_queue
+            .lock()
+            .unwrap()
+            .extend([frame(1), frame(2), frame(3)]);
+
+        assert_eq!(player.take_decoded_frame().unwrap().sequence, 3);
+        assert!(player.take_decoded_frame().is_none());
+        assert_eq!(player.dropped_decoded_frames(), 2);
+    }
+
+    #[test]
+    fn audio_clock_holds_future_frames_until_they_are_due() {
+        let player = NativePlayer::new().unwrap();
+        *player.state.lock().unwrap() = Some(super::PlaybackState {
+            path: PathBuf::new(),
+            has_audio: true,
+            is_playing: true,
+            started_at: Instant::now(),
+            position_ms: 0,
+            duration_ms: 10_000,
+            video_width: 1,
+            video_height: 1,
+        });
+        player
+            .frame_queue
+            .lock()
+            .unwrap()
+            .extend([frame(100), frame(200)]);
+        player.audio_clock_ms.store(50, Ordering::Release);
+
+        assert_eq!(
+            player.take_decoded_frame().unwrap().captured_at,
+            Duration::from_millis(100)
+        );
+        assert!(player.take_decoded_frame().is_none());
+        player.audio_clock_ms.store(150, Ordering::Release);
+        assert_eq!(
+            player.take_decoded_frame().unwrap().captured_at,
+            Duration::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn parses_frame_timestamps_and_audio_clock() {
+        assert_eq!(
+            parse_showinfo_pts_ms("[Parsed_showinfo] n: 1 pts: 2400 pts_time:0.1 duration: 1001"),
+            Some(100)
+        );
+        assert_eq!(
+            parse_ffplay_audio_clock_ms("  12.34 M-A: 0.000 fd=0 aq=12KB"),
+            Some(12_340)
+        );
+        assert_eq!(parse_ffplay_audio_clock_ms("nan M-A: nan fd=0"), None);
+        assert_eq!(parse_ffplay_audio_clock_ms("AAC decoder warning"), None);
     }
 }
 
