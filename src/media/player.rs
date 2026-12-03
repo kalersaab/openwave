@@ -51,7 +51,6 @@ impl Player {
             return Ok(format);
         }
 
-        // Open with native player
         self.native_player
             .open_with_frame_output(path_ref, format.is_video())
             .map_err(|e| crate::error::OpenWaveError::Io {
@@ -206,7 +205,6 @@ impl Player {
         self.native_player.dropped_decoded_frames()
     }
 
-    /// Native player doesn't have codec detection errors in the same way VLC did
     pub fn take_missing_codec_error(&self) -> Option<OpenWaveError> {
         None
     }

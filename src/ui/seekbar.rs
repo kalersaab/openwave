@@ -1,8 +1,6 @@
 use crate::ui::state::format_time;
 use eframe::egui;
 
-/// Draw an interactive seek bar. Returns the requested position in seconds
-/// when the user clicks or drags inside the bar.
 pub fn show(ui: &mut egui::Ui, position: f64, duration: f64) -> Option<f64> {
     let progress = if duration > 0.0 {
         (position / duration).clamp(0.0, 1.0)

@@ -48,8 +48,6 @@ impl App {
         )
     }
 
-    /// Open a media file, reporting detection failures through the error
-    /// handler so the UI layer can surface an unsupported-format message.
     pub fn open_media(&mut self, path: impl AsRef<Path>) -> Result<MediaFormat> {
         match self.player.open(path) {
             Ok(format) => Ok(format),

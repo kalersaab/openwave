@@ -55,7 +55,6 @@ pub fn handle(ctx: &egui::Context) -> Option<ShortcutAction> {
     None
 }
 
-/// Human-readable shortcut list shared by the help window.
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "Play / pause"),
     ("Left / Right", "Seek backward / forward 5 seconds"),

@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
+use openwave_core::demux::mkv::MkvReader;
 use openwave_core::demux::mp4::{Mp4Reader, TrackType};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -73,31 +74,53 @@ impl NativePlayer {
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
-            .unwrap_or("");
-        if !matches!(
-            extension.to_ascii_lowercase().as_str(),
-            "mp4" | "m4v" | "mov"
-        ) {
-            anyhow::bail!("NativePlayer currently supports MP4/MOV video files");
-        }
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
-        let reader = BufReader::new(File::open(path)?);
-        let mp4_reader = Mp4Reader::new(reader).context("Failed to parse MP4 video metadata")?;
-        let video_track = mp4_reader
-            .tracks()
-            .iter()
-            .find(|track| track.track_type == TrackType::Video)
-            .context("No video track found")?;
-        let has_audio = mp4_reader
-            .tracks()
-            .iter()
-            .any(|track| track.track_type == TrackType::Audio);
-        let timescale = i64::from(video_track.timescale);
-        anyhow::ensure!(timescale > 0, "Invalid video track timescale");
-        let duration_ms =
-            (video_track.duration as u128 * 1000 / timescale as u128).min(i64::MAX as u128) as i64;
-        let video_width = video_track.width.context("Video width is missing")?;
-        let video_height = video_track.height.context("Video height is missing")?;
+        let (has_audio, duration_ms, video_width, video_height) = match extension.as_str() {
+            "mp4" | "m4v" | "mov" => {
+                let reader = BufReader::new(File::open(path)?);
+                let mp4_reader =
+                    Mp4Reader::new(reader).context("Failed to parse MP4 video metadata")?;
+                let video_track = mp4_reader
+                    .tracks()
+                    .iter()
+                    .find(|track| track.track_type == TrackType::Video)
+                    .context("No video track found")?;
+                let has_audio = mp4_reader
+                    .tracks()
+                    .iter()
+                    .any(|track| track.track_type == TrackType::Audio);
+                let timescale = i64::from(video_track.timescale);
+                anyhow::ensure!(timescale > 0, "Invalid video track timescale");
+                let duration_ms = (video_track.duration as u128 * 1000 / timescale as u128)
+                    .min(i64::MAX as u128) as i64;
+                let video_width = video_track.width.context("Video width is missing")?;
+                let video_height = video_track.height.context("Video height is missing")?;
+                (has_audio, duration_ms, video_width, video_height)
+            }
+            "mkv" | "webm" => {
+                let reader = BufReader::new(File::open(path)?);
+                let mkv_reader =
+                    MkvReader::new(reader).context("Failed to parse MKV video metadata")?;
+                let video_track = mkv_reader
+                    .tracks()
+                    .iter()
+                    .find(|track| track.is_video())
+                    .context("No video track found")?;
+                let has_audio = mkv_reader.tracks().iter().any(|track| track.is_audio());
+                let duration_ms = mkv_duration_ms(
+                    &mkv_reader,
+                    video_track.track_id,
+                    video_track.default_duration,
+                );
+                let video_width = video_track.width.context("Video width is missing")?;
+                let video_height = video_track.height.context("Video height is missing")?;
+                (has_audio, duration_ms, video_width, video_height)
+            }
+            _ => anyhow::bail!("NativePlayer supports MP4/MOV and MKV/WebM video files"),
+        };
+
         anyhow::ensure!(
             video_width > 0 && video_height > 0,
             "Invalid video dimensions"
@@ -552,6 +575,34 @@ impl Drop for NativePlayer {
             let _ = child.wait();
         }
     }
+}
+
+fn mkv_duration_ms<R: Read + Seek>(
+    reader: &MkvReader<R>,
+    track_id: u32,
+    default_duration: Option<u64>,
+) -> i64 {
+    if let Some(duration) = reader.info().duration {
+        return (duration / 1_000_000).min(i64::MAX as u64) as i64;
+    }
+
+    let Some(sample_count) = reader.sample_count(track_id) else {
+        return 0;
+    };
+    if sample_count == 0 {
+        return 0;
+    }
+
+    let end_ns = reader
+        .sample_timing(track_id, (sample_count - 1) as u32)
+        .map(|timing| timing.pts.max(0) as u64 + timing.duration)
+        .unwrap_or_else(|_| {
+            default_duration
+                .unwrap_or(0)
+                .saturating_mul(sample_count as u64)
+        });
+
+    (end_ns / 1_000_000).min(i64::MAX as u64) as i64
 }
 
 fn stop_child_result(child: &Mutex<Option<Child>>, label: &str) -> Result<()> {

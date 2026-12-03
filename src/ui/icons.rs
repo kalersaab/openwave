@@ -2,7 +2,6 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Icon manager for loading and caching SVG icons
 pub struct IconManager {
     icons: HashMap<String, Arc<ColorImage>>,
     textures: HashMap<String, TextureHandle>,
@@ -25,7 +24,6 @@ impl IconManager {
         }
     }
 
-    /// Load an SVG icon from the assets directory
     pub fn load_svg(
         &mut self,
         name: &str,
@@ -49,7 +47,6 @@ impl IconManager {
 
         resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-        // Convert RGBA to ColorImage
         let pixels = pixmap.data();
         let mut rgba_pixels = Vec::with_capacity((size * size * 4) as usize);
 
@@ -68,7 +65,6 @@ impl IconManager {
         Ok(arc_image)
     }
 
-    /// Get or create a texture for an icon
     pub fn get_texture(
         &mut self,
         ctx: &egui::Context,
@@ -94,7 +90,6 @@ impl Default for IconManager {
     }
 }
 
-// SVG icon data embedded at compile time
 pub const PLAY_SVG: &str = include_str!("../../assets/svg/play.svg");
 pub const PAUSE_SVG: &str = include_str!("../../assets/svg/pause.svg");
 pub const STOP_SVG: &str = include_str!("../../assets/svg/stop.svg");

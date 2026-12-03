@@ -20,11 +20,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) -> Vec<TransportAction> {
         let has_media = state.has_media();
         let ctx = ui.ctx().clone();
 
-        // Center transport controls
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.allocate_space(egui::vec2(ui.available_width() * 0.5 - 120.0, 0.0));
 
-            // Previous button
             if let Ok(texture) = state.icon_manager.get_texture(&ctx, "back", BACK_SVG, 32) {
                 let img = egui::Image::new(&texture).fit_to_exact_size(egui::vec2(24.0, 24.0));
                 let button = ui.add_enabled(
@@ -40,7 +38,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) -> Vec<TransportAction> {
 
             ui.add_space(2.0);
 
-            // Play/Pause button (larger)
             let (icon_name, icon_svg) = if state.playback.playing {
                 ("pause", PAUSE_SVG)
             } else {
@@ -65,7 +62,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) -> Vec<TransportAction> {
 
             ui.add_space(2.0);
 
-            // Stop button
             if let Ok(texture) = state.icon_manager.get_texture(&ctx, "stop", STOP_SVG, 32) {
                 let img = egui::Image::new(&texture).fit_to_exact_size(egui::vec2(24.0, 24.0));
                 let button = ui.add_enabled(
@@ -96,7 +92,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) -> Vec<TransportAction> {
             }
         });
 
-        // Push volume controls to the right
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Speed control (rightmost)
             let mut speed = state.playback.speed;
@@ -115,7 +110,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) -> Vec<TransportAction> {
 
             ui.separator();
 
-            // Volume slider
             let mut volume = state.playback.volume;
             ui.spacing_mut().slider_width = 120.0;
             if ui
@@ -130,7 +124,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) -> Vec<TransportAction> {
                 actions.push(TransportAction::SetVolume(volume));
             }
 
-            // Mute button
             let (mute_name, mute_svg) = if state.playback.muted {
                 ("mute", MUTE_SVG)
             } else {

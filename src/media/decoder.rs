@@ -3,10 +3,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// Maximum number of bytes read while probing a file. Container metadata
-/// (including Matroska tracks and Ogg identification headers) normally lives
-/// well inside this window, keeping format detection comfortably below the
-/// 500 ms budget.
 pub const DEFAULT_MAX_PROBE_BYTES: usize = 2 * 1024 * 1024;
 
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
@@ -221,12 +217,9 @@ impl std::fmt::Display for Codec {
     }
 }
 
-/// Result of probing a media file's container and stream codecs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaFormat {
     pub container: Option<ContainerFormat>,
-    /// Set when the file is an audio-only media format such as MP3, FLAC or
-    /// an Opus-in-Ogg stream.
     pub audio_format: Option<AudioFormat>,
     pub kind: MediaKind,
     pub video_codecs: Vec<VideoCodec>,
@@ -297,7 +290,6 @@ impl MediaFormat {
     }
 }
 
-/// Detects media containers and the codecs required to decode them.
 #[derive(Debug, Clone)]
 pub struct FormatDetector {
     max_probe_bytes: usize,
@@ -316,7 +308,6 @@ impl FormatDetector {
         }
     }
 
-    /// Limit how much of the file header is read during detection.
     pub fn with_max_probe_bytes(mut self, max_probe_bytes: usize) -> Self {
         self.max_probe_bytes = max_probe_bytes.max(16);
         self
@@ -343,10 +334,6 @@ impl FormatDetector {
             .detect_bytes(&probe, extension.as_deref())
             .map_err(|error| error.with_path(path))?;
 
-        // An MP4/MOV file can keep its `moov` atom (which holds the codec
-        // descriptions) after a large `mdat`. The initial probe may not reach
-        // it, so walk the top-level atoms directly instead of reading the
-        // whole file.
         if matches!(
             format.container,
             Some(ContainerFormat::Mp4 | ContainerFormat::Mov)
@@ -365,9 +352,6 @@ impl FormatDetector {
         Ok(format)
     }
 
-    /// Detect a format from an in-memory header or an entire small file.
-    /// `extension` is only used as a hint for ambiguous containers and for
-    /// audio-only extension fallbacks.
     pub fn detect_bytes(&self, data: &[u8], extension: Option<&str>) -> Result<MediaFormat> {
         let normalized = extension.map(|value| normalize_extension_str(value).to_ascii_lowercase());
         let ext = normalized.as_deref();
@@ -1585,7 +1569,6 @@ mod tests {
         data.push(0x05);
         data.extend_from_slice(&9u32.to_be_bytes());
 
-        // Video tag with AVC sequence header.
         data.extend_from_slice(&0u32.to_be_bytes());
         data.push(9);
         data.extend_from_slice(&[0, 0, 5]);
@@ -1593,7 +1576,6 @@ mod tests {
         data.extend_from_slice(&[0, 0, 0]);
         data.extend_from_slice(&[0x17, 0x00, 0, 0, 0]);
 
-        // Audio tag with AAC sequence header.
         data.extend_from_slice(&0u32.to_be_bytes());
         data.push(8);
         data.extend_from_slice(&[0, 0, 2]);
