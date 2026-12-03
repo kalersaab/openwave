@@ -23,7 +23,6 @@ impl Player {
         }
     }
 
-    /// Probe the media file and make it the current item.
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<MediaFormat> {
         let path_ref = path.as_ref();
         let format = self.detector.detect(path_ref)?;
@@ -33,7 +32,10 @@ impl Player {
             .unwrap_or("")
             .to_lowercase();
 
-        if ext == "mp3" || ext == "wav" || ext == "wave" {
+        if matches!(
+            ext.as_str(),
+            "mp3" | "wav" | "wave" | "aac" | "m4a" | "m4b" | "m4p"
+        ) {
             match AudioEngine::open(path_ref) {
                 Ok(engine) => {
                     self.audio_engine = Some(engine);
